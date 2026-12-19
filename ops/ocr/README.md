@@ -5,7 +5,10 @@
 ## 成员资格与信任边界
 
 - 只接受目标仓库属于 `cloudhouse-org`、仍开放且基础分支属于该仓库的 PR。
-- 审查前从 GitHub PR API 读取实时 `author_association`，仅放行 `MEMBER` 和 `OWNER`。发布每条意见前再次读取 PR 状态、head SHA、目标仓库和成员关系；PR 关闭、更新或作者失去成员资格时丢弃结果。
+- GitHub 托管的 authorize job 只做粗筛：PR 作者必须对目标仓库有访问权（`author_association` 为 `MEMBER`、`OWNER` 或 `COLLABORATOR`）。没有仓库访问权的外部作者不会分配自托管 runner。
+- 真正的成员判定在 dyw-003 的可信代码里实时完成：`ops/ocr/membership.py` 用本机专用凭据读取组织成员名单，只有 `/orgs/{org}/members/{author}` 返回 204 才放行。外部协作者不是组织成员，因此被拒绝。
+- 判定失败关闭：凭据缺失、权限不足、API 不可达或返回意外状态时，membership job 直接失败，不启动审查；确认非成员时跳过审查并写入步骤摘要。
+- 发布每条意见前再次读取 PR 状态、head SHA、目标仓库，并重新核验作者成员资格；PR 关闭、更新或作者失去成员资格时丢弃结果。
 - 支持组织成员从 fork 提交的 PR。其他仓库的外部成员身份或协作者关系不会放行。
 - 审查工作树检出目标仓库的可信 base SHA，只抓取 PR Git 对象用于 diff；不 checkout、不执行、不加载 PR 分支中的规则或脚本。
 - `cloudhouse-review` runner group 必须限制为本可复用 workflow 的完整路径和固定 SHA。不要把标签当作权限边界，也不要将此 runner 加入 CI 或 production runner group。
@@ -13,7 +16,7 @@
 
 ## 配置与本机凭据
 
-在 `cloudhouse-org` 的所有**未归档仓库**（私有和公共）安装调用 workflow。可复用 workflow 会再次检查仓库归属、PR 仍开放、base 属于当前仓库，并且 PR 作者的 `author_association` 为 `MEMBER` 或 `OWNER`；外部作者不会分配自托管 runner。`cloudhouse-review` runner group 允许公共仓库，但只允许调用固定 SHA 的本可复用 workflow。
+在 `cloudhouse-org` 的所有**未归档仓库**（私有和公共）安装调用 workflow。可复用 workflow 会再次检查仓库归属、PR 仍开放、base 属于当前仓库，并且 PR 作者对目标仓库有访问权；没有仓库访问权的外部作者不会分配自托管 runner。`cloudhouse-review` runner group 允许公共仓库，但只允许调用固定 SHA 的本可复用 workflow。
 
 每个私有仓库单独配置以下 Actions variables（变量不是凭据）：
 
@@ -29,7 +32,18 @@ GitHub Actions secret 不用于这条链路。模型 token 只保存在 dyw-003 
 
 在 dyw-003 上以 root 交互运行 `ops/ocr/setup-runner-token.sh`，在隐藏提示中输入专用模型 token。脚本不会回显或覆盖已有 token 文件。不要把 token 写进命令参数、仓库、Issue、PR 或聊天；轮换时按运维流程先移除旧文件再重新安装。若本机凭据文件或权限不符合要求，审查任务会失败关闭。
 
-无需 `OCR_ORG_MEMBERSHIP_TOKEN`：成员资格以 GitHub 返回的 PR `author_association` 判断，并在发布时复核。
+## 组织成员核验凭据
+
+工作流的 `GITHUB_TOKEN` 读不到组织成员名单：它只能看到直接协作者，`/orgs/{org}/members/{author}` 对真实成员返回 404，团队与 GraphQL 成员接口不可访问。因此成员判定必须使用可读取组织成员名单的专用只读凭据。
+
+凭据只保存在 dyw-003 的 `/etc/cloudhouse-review/membership-credential`，所有者 `root:cloudhouse-review`、权限 `0640`；父目录 `root:cloudhouse-review`、`0750`。`ops/ocr/membership.py` 会校验路径类型、属主、属组与权限，不符合即失败关闭。凭据不会写入 workflow 输出、步骤摘要或日志。
+
+在 dyw-003 上以 root 运行 `ops/ocr/setup-membership-credential.sh` 安装，两种形式二选一：
+
+- 隐藏提示输入令牌：`bash ops/ocr/setup-membership-credential.sh`
+- GitHub App 私钥：`bash ops/ocr/setup-membership-credential.sh --app-id <数字> --key-file <私钥文件>`。App 只需组织 `Members: read-only` 权限；核验时按 `members: read` 申请最小权限的安装令牌。
+
+不要使用个人广权限令牌；仓库里遗留的 `OCR_ORG_MEMBERSHIP_TOKEN` Actions secret 不参与本链路。
 
 ## 仓库规则与审查成本
 

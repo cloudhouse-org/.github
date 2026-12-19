@@ -84,24 +84,32 @@ class Tests(unittest.TestCase):
 
     def test_api_uses_current_head_and_repo(self):
         gh = publish.GitHub('token', 'org/repo', 7, 'a' * 40)
-        with patch.object(gh, 'request', return_value={'state': 'open', 'head': {'sha': 'b' * 40, 'repo': {'full_name': 'org/repo'}}, 'base': {'repo': {'full_name': 'org/repo'}}, 'author_association': 'MEMBER'}):
+        changed = {'state': 'open', 'user': {'login': 'member-one'},
+                   'head': {'sha': 'b' * 40, 'repo': {'full_name': 'org/repo'}},
+                   'base': {'repo': {'full_name': 'org/repo'}}}
+        with patch.object(gh, 'request', return_value=changed), \
+                patch.object(publish.membership, 'verify_member') as verify:
             with self.assertRaises(publish.Stale):
                 gh.check_head()
+        verify.assert_not_called()
 
-    def test_api_accepts_member_fork_and_rejects_nonmember(self):
+    def test_api_accepts_member_fork_and_rejects_unverified_membership(self):
         gh = publish.GitHub('token', 'org/repo', 7, 'a' * 40)
         member_fork_pr = {
             'state': 'open',
+            'user': {'login': 'member-one'},
             'head': {'sha': 'a' * 40, 'repo': {'full_name': 'member-fork/repo'}},
             'base': {'repo': {'full_name': 'org/repo'}},
-            'author_association': 'MEMBER',
         }
-        with patch.object(gh, 'request', return_value=member_fork_pr):
+        with patch.object(gh, 'request', return_value=member_fork_pr), \
+                patch.object(publish.membership, 'verify_member') as verify:
             gh.check_head()
+        verify.assert_called_once_with('org', 'member-one')
 
-        for association in ('COLLABORATOR', 'CONTRIBUTOR', 'NONE'):
-            pr = {**member_fork_pr, 'author_association': association}
-            with patch.object(gh, 'request', return_value=pr):
+        for error in (publish.membership.Denied('not a member'),
+                      publish.membership.Unavailable('no credential')):
+            with patch.object(gh, 'request', return_value=member_fork_pr), \
+                    patch.object(publish.membership, 'verify_member', side_effect=error):
                 with self.assertRaises(publish.Stale):
                     gh.check_head()
 

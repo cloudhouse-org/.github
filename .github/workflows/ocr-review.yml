@@ -27,6 +27,7 @@ jobs:
       base_sha: ${{ steps.gate.outputs.base_sha }}
       head_sha: ${{ steps.gate.outputs.head_sha }}
       pr_number: ${{ steps.gate.outputs.pr_number }}
+      author_login: ${{ steps.gate.outputs.author_login }}
     steps:
       - name: Check PR membership, state, and OCR configuration
         id: gate
@@ -46,6 +47,7 @@ jobs:
           reason=not_eligible
           base_sha=
           head_sha=
+          author_login=
           if [[ "$REPOSITORY_OWNER" != "cloudhouse-org" ]]; then
             reason=outside_organization
           elif [[ "$CALLER_EVENT" != "pull_request_target" && "$CALLER_EVENT" != "workflow_dispatch" ]]; then
@@ -66,12 +68,15 @@ jobs:
               head_repository="$(jq -r '.head.repo.full_name // ""' <<< "$pr_json")"
               base_sha="$(jq -r '.base.sha // ""' <<< "$pr_json")"
               head_sha="$(jq -r '.head.sha // ""' <<< "$pr_json")"
+              author_login="$(jq -r '.user.login // ""' <<< "$pr_json")"
               if [[ "$state" != "open" ]]; then
                 reason=pr_not_open
               elif [[ "$base_repository" != "$REPOSITORY" || -z "$head_repository" ]]; then
                 reason=invalid_pr_repositories
-              elif [[ "$author_association" != "MEMBER" && "$author_association" != "OWNER" ]]; then
-                reason=author_not_organization_member
+              elif [[ "$author_association" != "MEMBER" && "$author_association" != "OWNER" && "$author_association" != "COLLABORATOR" ]]; then
+                reason=author_without_repository_access
+              elif [[ ! "$author_login" =~ ^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$ ]]; then
+                reason=invalid_pr_author
               elif [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ || ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
                 reason=invalid_pr_revision
               else
@@ -88,14 +93,50 @@ jobs:
             printf 'base_sha=%s\n' "$base_sha"
             printf 'head_sha=%s\n' "$head_sha"
             printf 'pr_number=%s\n' "$PR_NUMBER"
+            printf 'author_login=%s\n' "$author_login"
           } >> "$GITHUB_OUTPUT"
           if [[ "$eligible" != "true" ]]; then
-            printf 'OCR skipped: `%s`. No self-hosted runner was assigned.\n' "$reason" >> "$GITHUB_STEP_SUMMARY"
+            printf 'OCR skipped: `%s`. No review was started.\n' "$reason" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  review:
+  membership:
+    name: Verify organization membership on the trusted runner
     needs: authorize
     if: needs.authorize.outputs.eligible == 'true'
+    runs-on:
+      group: cloudhouse-review
+      labels: [self-hosted, linux, x64, cloudhouse-review]
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      eligible: ${{ steps.membership.outputs.eligible }}
+      reason: ${{ steps.membership.outputs.reason }}
+    steps:
+      - name: Checkout trusted shared reviewer source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: trusted-ocr
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted membership verifier
+        shell: bash
+        run: python3 -m unittest discover -s "$GITHUB_WORKSPACE/trusted-ocr/ops/ocr" -p 'test_membership.py'
+
+      - name: Confirm the author is an organization member
+        id: membership
+        env:
+          OCR_REPOSITORY: ${{ github.repository }}
+          OCR_AUTHOR: ${{ needs.authorize.outputs.author_login }}
+        shell: bash
+        run: python3 "$GITHUB_WORKSPACE/trusted-ocr/ops/ocr/membership.py"
+
+  review:
+    needs: [authorize, membership]
+    if: needs.authorize.outputs.eligible == 'true' && needs.membership.outputs.eligible == 'true'
     runs-on:
       group: cloudhouse-review
       labels: [self-hosted, linux, x64, cloudhouse-review]
