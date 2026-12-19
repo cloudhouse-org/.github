@@ -9,6 +9,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import membership
+
 MARKER = '<!-- cloudhouse-ocr-summary -->'
 INLINE_MARKER = '<!-- cloudhouse-ocr-finding:'
 
@@ -58,9 +60,12 @@ class GitHub:
         base_repo = base.get('repo')
         if (pr.get('state') != 'open' or head.get('sha') != self.head
                 or head_repo is None or base_repo is None
-                or base_repo.get('full_name') != self.repo
-                or pr.get('author_association') not in ('MEMBER', 'OWNER')):
+                or base_repo.get('full_name') != self.repo):
             raise Stale('PR changed or no longer eligible; results discarded')
+        try:
+            membership.verify_member(self.repo.split('/')[0], (pr.get('user') or {}).get('login'))
+        except (membership.Denied, membership.Unavailable) as exc:
+            raise Stale(f'author membership could not be confirmed: {exc}') from exc
 
     def write(self, method, path, payload):
         self.check_head()
